@@ -1,0 +1,29 @@
+{
+  "camera_name": "camera 1",
+  "mode": "both",
+  "device": "cpu",
+  "shelf": {
+    "weights": "models/shelf_best.pt",
+    "confidence": 0.35,
+    "alert_min_gaps": 1,
+    "alert_after_seconds": 3
+  },
+  "queue": {
+    "person_model": "models/yolo11s.pt",
+    "confidence": 0.35,
+    "imgsz": 640,
+    "zone": [],
+    "anchor": "feet",
+    "alert_threshold": 5,
+    "seconds_per_customer": 45,
+    "alert_after_seconds": 2,
+    "alert_text": "OPEN ANOTHER COUNTER"
+  },
+  "alerts": {
+    "cooldown_seconds": 60,
+    "csv_log": "",
+    "webhook_url": "",
+    "telegram_bot_token": "",
+    "telegram_chat_id": ""
+  }
+}
