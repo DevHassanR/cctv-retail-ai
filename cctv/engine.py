@@ -1,8 +1,10 @@
-"""The AI: empty-shelf gap detector (fine-tuned YOLO11n) + checkout queue counter (YOLO11 person detector + ByteTrack + zone)."""
+"""The AI: empty-shelf gaps (fine-tuned YOLO11n), misplaced items (product detector + shelf-category classifier + owner's shelf rules),
+checkout queue (YOLO11 person detector + ByteTrack + zone), and people features (occupancy, heatmap, unattended counter, after-hours)."""
 import os, time, collections
 import cv2, numpy as np
 from ultralytics import YOLO
 from .alerts import Alerter
+from .people import People
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RED, GREEN, WHITE, DARK, AMBER, BLUE = (52, 52, 235), (110, 200, 60), (255, 255, 255), (30, 24, 20), (0, 170, 255), (235, 160, 40)
@@ -37,18 +39,34 @@ def _alert(img, slot, head, sub, u):
     cv2.putText(img, "! " + head, (x + int(14 * u), y + int(30 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.85 * u, WHITE, max(2, int(2 * u)), cv2.LINE_AA)
     cv2.putText(img, sub, (x + int(14 * u), y + int(58 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * u, WHITE, max(1, int(u)), cv2.LINE_AA)
 
+MODES = {   # what each --mode turns on
+    "all": ("empty_shelf", "misplaced", "queue", "people"), "both": ("empty_shelf", "misplaced", "queue", "people"),
+    "shelf": ("empty_shelf", "misplaced"), "empty": ("empty_shelf",), "misplaced": ("misplaced",), "queue": ("queue", "people"), "people": ("people",),
+}
+
+def features(cfg):
+    on = set(MODES.get(cfg.get("mode", "all"), MODES["all"]))
+    for k, v in (cfg.get("features") or {}).items():
+        if v is False: on.discard(k)
+    if not cfg.get("misplaced", {}).get("zones"): on.discard("misplaced")   # no shelf rules yet
+    return on
+
 class Engine:
     def __init__(self, cfg):
-        self.cfg = cfg; self.mode = cfg.get("mode", "both")
+        self.cfg = cfg; self.mode = cfg.get("mode", "all"); self.on = features(cfg)
         s, q = cfg.get("shelf", {}), cfg.get("queue", {})
-        self.shelf_on = self.mode in ("shelf", "both"); self.queue_on = self.mode in ("queue", "both")
+        self.shelf_on = "empty_shelf" in self.on; self.queue_on = "queue" in self.on; self.people_on = "people" in self.on; self.mis_on = "misplaced" in self.on
         self.shelf_conf = float(s.get("confidence", 0.35)); self.min_gaps = int(s.get("alert_min_gaps", 1)); self.shelf_hold = float(s.get("alert_after_seconds", 3))
         self.limit = int(q.get("alert_threshold", 5)); self.spc = float(q.get("seconds_per_customer", 45)); self.q_hold = float(q.get("alert_after_seconds", 2))
         self.counter_name = q.get("alert_text", "OPEN ANOTHER COUNTER"); self.zone_n = q.get("zone") or []; self.anchor = q.get("anchor", "feet")
         self.person_conf = float(q.get("confidence", 0.35)); self.imgsz_p = int(q.get("imgsz", 640))
         dev = cfg.get("device", "cpu")
         if self.shelf_on: self.shelf = YOLO(os.path.join(HERE, s.get("weights", "models/shelf_best.pt")))
-        if self.queue_on:   # COCO-pretrained person detector (included in models/; if missing, Ultralytics downloads it)
+        if self.mis_on:
+            from .misplaced import ShelfChecker
+            self.checker = ShelfChecker(cfg, HERE, dev)
+        self.people = People(cfg) if self.people_on else None
+        if self.queue_on or self.people_on:   # COCO-pretrained person detector (included in models/; if missing, Ultralytics downloads it)
             pm = q.get("person_model", "models/yolo11s.pt"); pp = os.path.join(HERE, pm)
             self.person = YOLO(pp if os.path.exists(pp) else os.path.basename(pm))
         self.dev = dev; self.alerter = Alerter(cfg)
@@ -78,17 +96,28 @@ class Engine:
                 self.gap_since = t0 if self.gap_since is None else self.gap_since
                 if t0 - self.gap_since >= self.shelf_hold:
                     alerts.append(("SHELF EMPTY - Row %d" % worst, "%d gap(s) found - restock now" % n))
-                    self.alerter.fire("shelf_empty", "%d empty gap(s), worst row %d" % (n, worst), {"gaps": n, "row": worst}, t0)
+                    self.alerter.fire("shelf_empty", "Row %d: %d empty gap(s) on the shelf. Restock it." % (worst, n), {"gaps": n, "row": worst}, t0, img)
             else: self.gap_since = None
             self.stats.update(gaps=n, worst_row=worst)
-        if self.queue_on:
+        if self.mis_on:
+            res, due = self.checker.step(frame, t0); self.checker.draw(img, res, u)
+            nw = sum(len(r["wrong"]) for r in res)
+            panel.append(("Wrong-shelf items", str(nw), (120, 120, 255) if nw else (160, 230, 140)))
+            for zname, msg, k in due:
+                alerts.append(("FIX %s" % zname.upper(), msg.split(": ", 1)[1].replace(" Go fix it.", "")))
+                self.alerter.fire("misplaced:" + zname, msg, {"zone": zname, "items": k}, t0, img)
+            self.stats.update(misplaced=nw)
+        if self.queue_on or self.people_on:
             zone = self.zone_px(W, H)
             r = self.person.track(frame, persist=True, tracker="bytetrack.yaml", classes=[0], imgsz=self.imgsz_p, conf=self.person_conf, device=self.dev, verbose=False)[0]
             xy = r.boxes.xyxy.cpu().numpy(); ids = r.boxes.id.cpu().numpy().astype(int).tolist() if r.boxes.id is not None else [None] * len(xy)
             inside = 0; seen = set()
-            if zone is not None:
+            if zone is not None and self.queue_on:
                 ov = img.copy(); cv2.fillPoly(ov, [zone], BLUE); cv2.addWeighted(ov, 0.18, img, 0.82, 0, img); cv2.polylines(img, [zone], True, BLUE, max(2, int(2 * u)))
+            feet = [((x0 + x1) / 2, y1) for x0, y0, x1, y1 in xy]
             for (x0, y0, x1, y1), tid in zip(xy, ids):
+                if not self.queue_on:
+                    cv2.rectangle(img, (int(x0), int(y0)), (int(x1), int(y1)), AMBER, max(1, int(2 * u))); continue
                 p = ((x0 + x1) / 2, y1 if self.anchor == "feet" else (y0 + y1) / 2)
                 inz = zone is None or cv2.pointPolygonTest(zone, (float(p[0]), float(p[1])), False) >= 0
                 c = AMBER if inz else (180, 180, 180); cv2.rectangle(img, (int(x0), int(y0)), (int(x1), int(y1)), c, max(1, int(2 * u)))
@@ -99,7 +128,14 @@ class Engine:
                         _text(img, "%ds" % (t0 - self.dwell[tid]), x0, y0 - 2, 0.45 * u, DARK, AMBER, 1, 3)
             for k in list(self.dwell):
                 if k not in seen: self.dwell.pop(k)
-            self.qhist.append(inside); q = int(round(float(np.median(self.qhist))))
+            self.qhist.append(inside); q = int(round(float(np.median(self.qhist)))) if self.queue_on else 0
+            if self.people_on:
+                rows, pal = self.people.update(img.shape, feet, t0, q)
+                panel += rows
+                for kind, head, sub, msg in pal:
+                    alerts.append((head, sub)); self.alerter.fire(kind, msg, {"people": len(feet)}, t0, img)
+                self.stats.update(people=len(feet))
+        if self.queue_on:
             wait = q * self.spc; over = q > self.limit
             panel += [("People in zone" if zone is not None else "People (no zone set)", str(q), (120, 120, 255) if over else WHITE),
                       ("Est. wait*", "%d:%02d" % divmod(int(wait), 60), WHITE), ("Alert above", str(self.limit), (200, 200, 200))]
@@ -107,7 +143,7 @@ class Engine:
                 self.q_over_since = t0 if self.q_over_since is None else self.q_over_since
                 if t0 - self.q_over_since >= self.q_hold:
                     alerts.append((self.counter_name, "queue %d > limit %d - est. wait %d:%02d" % ((q, self.limit) + divmod(int(wait), 60))))
-                    self.alerter.fire("queue_long", "queue %d > limit %d, est. wait %ds" % (q, self.limit, wait), {"queue": q, "est_wait_s": wait}, t0)
+                    self.alerter.fire("queue_long", "%d people in the checkout line (limit %d), about %d:%02d wait. Open another counter." % ((q, self.limit) + divmod(int(wait), 60)), {"queue": q, "est_wait_s": wait}, t0, img)
             else: self.q_over_since = None
             self.stats.update(queue=q, est_wait_s=wait)
         dt_ = time.time() - tc; self.fps = 0.8 * self.fps + 0.2 * (1 / max(dt_, 1e-3)) if self.fps else 1 / max(dt_, 1e-3)

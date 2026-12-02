@@ -9,3 +9,5 @@ recordings/
 .gradio/
 !models/*.pt
 !samples/*.mp4
+references/
+alerts/

@@ -10,13 +10,16 @@ import argparse, os, sys, time
 from cctv import config
 
 def parse():
-    p = argparse.ArgumentParser(description="Empty-shelf detection + checkout queue counting on any camera (CPU is fine).")
+    p = argparse.ArgumentParser(description="Empty shelves, misplaced items, checkout line, counter, crowding and after-hours alerts on any camera (CPU is fine).")
     p.add_argument("--source", help="webcam index (0), video file, RTSP/HTTP URL or YouTube URL")
-    p.add_argument("--mode", choices=["shelf", "queue", "both"], help="what to detect (default from config: both)")
+    p.add_argument("--mode", choices=["all", "both", "shelf", "empty", "misplaced", "queue", "people"],
+                   help="what to watch: all (default), shelf = empty + misplaced, empty, misplaced, queue = line + people, people")
     p.add_argument("--draw-zone", action="store_true", help="click the checkout queue area on the first frame and save it")
     p.add_argument("--zone", help='zone as fractions "x,y;x,y;x,y;..." (0-1), alternative to clicking')
     p.add_argument("--threshold", type=int, help="alert when more than N people are in the queue zone")
     p.add_argument("--spc", type=float, help="seconds per customer, used to estimate wait")
+    p.add_argument("--max-people", type=int, help="'too crowded' alert above N people in view (0 = off)")
+    p.add_argument("--closed-hours", help='after-hours alert when anyone is seen, e.g. "22:00-07:00"')
     p.add_argument("--log", help="write alerts to this CSV file, e.g. alerts.csv")
     p.add_argument("--webhook", help="POST each alert as JSON to this URL (off by default)")
     p.add_argument("--telegram-token", help="Telegram bot token (off by default)")
@@ -57,9 +60,11 @@ def main():
     if not a.source:
         print("Tell me which camera: python app.py --source 0   (or a video file / RTSP / YouTube URL). Or: python app.py --web"); sys.exit(1)
     cfg = config.load(a.config)
-    if a.mode: cfg["mode"] = a.mode
+    if a.mode: cfg["mode"] = a.mode; cfg["features"] = {}   # --mode wins over the on/off ticks saved by the web UI
     if a.threshold is not None: cfg["queue"]["alert_threshold"] = a.threshold
     if a.spc is not None: cfg["queue"]["seconds_per_customer"] = a.spc
+    if a.max_people is not None: cfg["people"]["max_people"] = a.max_people
+    if a.closed_hours is not None: cfg["people"]["closed_hours"] = a.closed_hours
     if a.log: cfg["alerts"]["csv_log"] = a.log
     if a.webhook: cfg["alerts"]["webhook_url"] = a.webhook
     if a.telegram_token: cfg["alerts"]["telegram_bot_token"] = a.telegram_token
@@ -76,7 +81,7 @@ def main():
     print("Opening", a.source, "..."); src = Source(a.source, realtime=rt); print("Connected:", src.label, "| real-time:", src.realtime)
     _, first = src.read()
     if first is None: print("No video frames."); sys.exit(1)
-    if cfg["mode"] in ("queue", "both") and (a.draw_zone or not cfg["queue"]["zone"]):
+    if cfg["mode"] in ("queue", "both", "all") and cfg.get("features", {}).get("queue", True) and (a.draw_zone or not cfg["queue"]["zone"]):
         if a.no_window: print("No queue zone set and no window to draw it in - use --zone or the web UI (python app.py --web). Counting the whole frame for now.")
         else:
             try: draw_zone(first, cfg, a.config)

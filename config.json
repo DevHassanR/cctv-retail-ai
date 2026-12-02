@@ -19,8 +19,36 @@
     "alert_after_seconds": 2,
     "alert_text": "OPEN ANOTHER COUNTER"
   },
+  "features": {
+    "empty_shelf": true,
+    "misplaced": true,
+    "queue": true,
+    "people": true
+  },
+  "misplaced": {
+    "detector": "models/products_best.pt",
+    "classifier": "models/shelf_cls.pt",
+    "imgsz": 960,
+    "detector_confidence": 0.3,
+    "min_confidence": 0.7,
+    "reference_similarity": 0.85,
+    "alert_after_seconds": 5,
+    "check_every_seconds": 1.0,
+    "alert_min_items": 1,
+    "zones": []
+  },
+  "people": {
+    "max_people": 0,
+    "counter_zone": [],
+    "counter_name": "Checkout counter",
+    "unattended_after_seconds": 30,
+    "only_when_customers_waiting": true,
+    "closed_hours": "",
+    "intrusion_after_seconds": 2
+  },
   "alerts": {
     "cooldown_seconds": 60,
+    "snapshot_dir": "alerts",
     "csv_log": "",
     "webhook_url": "",
     "telegram_bot_token": "",

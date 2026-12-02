@@ -25,6 +25,12 @@ class Source:
         self.src, self.live, self.label = resolve(source)
         self.realtime = self.live if realtime is None else realtime
         self.cap = None; self.proc = None; self.frame = None; self.n = 0; self.ok = True; self.fps = 25.0
+        self.still = None
+        if isinstance(self.src, str) and self.src.lower().endswith((".jpg", ".jpeg", ".png", ".bmp", ".webp")):   # a photo: repeat it like a still camera
+            self.still = cv2.imread(self.src)
+            if self.still is None: raise RuntimeError("Could not open photo: %s" % source)
+            self.live = False; self.realtime = False; self.label = "photo " + self.src.replace("\\", "/").split("/")[-1]; self.fps = 5.0; self.limit = 1 if realtime is False else 10 ** 9
+            return
         is_hls = isinstance(self.src, str) and (".m3u8" in self.src or "googlevideo" in self.src or "manifest" in self.src)
         if is_hls and shutil.which("ffmpeg"):
             self._open_ffmpeg()
@@ -71,6 +77,10 @@ class Source:
 
     def read(self):
         """Returns (frame_id, frame) or (None, None) at end of stream."""
+        if self.still is not None:
+            if self.n >= self.limit: return None, None
+            if self.n: time.sleep(1 / self.fps)
+            self.n += 1; return self.n, self.still.copy()
         if self.realtime:
             last = getattr(self, "_last", -1)
             while self.ok and self.n == last: time.sleep(0.003)
@@ -82,5 +92,6 @@ class Source:
 
     def close(self):
         self.ok = False
+        if self.still is not None: return
         if self.cap is not None: self.cap.release()
         if self.proc is not None: self.proc.kill()
